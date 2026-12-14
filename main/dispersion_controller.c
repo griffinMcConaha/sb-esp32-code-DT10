@@ -223,17 +223,20 @@ static void bypass_startup_check(void)
 	send_stm32_line("STATUS:OK,STARTUP_CHECK_BYPASSED\r\n");
 }
 
-// Accepts commands:[]
-// 1) PCT:<percent>
+// Accepts commands (one per CR/LF-terminated line, case-sensitive):
+// 1) PCT:<percent>                  same percent for salt and brine
 // 2) SALT:<percent>,BRINE:<percent>
-// 3) TEST SALT <percent>
-// 4) TEST BRINE <percent>
-// 5) STARTUP_CHECK
+// 3) TEST SALT <percent>            salt only, brine 0
+// 4) TEST BRINE <percent>           brine only, salt 0
+// 5) STARTUP_CHECK                  run the 180 s agitation check
 // 6) STARTUP_BYPASS
 // 7) s / S (shortcut for STARTUP_BYPASS)
 // 8) AGITATOR ON / AGITATOR OFF
 // 9) THROWER ON  / THROWER OFF
-// 10) VIBRATION ON / VIBRATION OFF
+// 10) RELAY ON / RELAY OFF          Sabertooth power relay
+// 11) VIBRATION ON / VIBRATION OFF
+// Commands 1-4 are refused with STATUS:ERROR,STARTUP_REQUIRED until the
+// startup gate opens. Anything else gets STATUS:ERROR,BAD_CMD.
 static void process_stm32_command(const char *line)
 {
 	if (!line || line[0] == '\0') {
