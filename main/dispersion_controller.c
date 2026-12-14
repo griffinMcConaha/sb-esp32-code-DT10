@@ -12,16 +12,33 @@
 // This module is the ESP32-side spreader controller. It translates high-level
 // SALT/BRINE commands from the STM32 into DAC outputs and GPIO enables, while
 // also measuring flow/RPM feedback and reporting that telemetry back upstream.
+//
+// Runtime layout (all started from dispersion_controller_start()):
+//   on_rpm_pulse / on_flow_pulse  GPIO ISRs, count rising edges only
+//   rpm_task       (prio 11)      every 1 s turns the RPM edge count into RPM
+//   flow_task      (prio 11)      every 1 s turns the flow edge count into Hz
+//   stm32_rx_task  (prio 8)       reads UART1 and runs one command per line
+//   main_loop_task (prio 9)       every 150 ms writes the DACs, runs the
+//                                 startup gate and sends a FLOW: frame
+//
+// Locking: pulse_mux guards the pulse counters, the DAC setpoints and the
+// commanded percentages; feedback_mux guards the measured feedback snapshot.
+// Both are spinlocks, so the critical sections are kept to a few assignments.
 
 // Shared runtime state guarded by spinlocks for ISR/task safety.
 static portMUX_TYPE pulse_mux = portMUX_INITIALIZER_UNLOCKED;
 
+// Rising edges seen on RPM_PIN since rpm_task last ran; reset every period.
 static volatile uint32_t rpm_pulse_count = 0;
-static volatile float rpm_value = 0.0f;
+static volatile float rpm_value = 0.0f;   // Last computed salt auger RPM
 
+// Free-running count of flow-meter edges; flow_task takes deltas of it.
 static volatile uint32_t flow_pulse_count = 0;
-static volatile float flow_freq_hz = 0.0f;
+static volatile float flow_freq_hz = 0.0f; // Last measured flow-meter frequency
 
+// Current analog setpoints. v1/dac1 drive the salt motor controller (GPIO25),
+// v2/dac2 drive the brine pump controller (GPIO26). main_loop_task writes the
+// DAC codes to the hardware; apply_percentages() is the only writer.
 static volatile float v1 = 0.0f;
 static volatile float v2 = 0.0f;
 static volatile uint8_t dac1_val = 0;
@@ -31,6 +48,8 @@ static dac_oneshot_handle_t dac1_handle = NULL;
 static dac_oneshot_handle_t dac2_handle = NULL;
 static QueueHandle_t uart_event_queue = NULL;
 
+// Latest measured feedback, shared between the estimator tasks and the
+// telemetry loop under feedback_mux.
 typedef struct {
 	float rpm;
 	float flow_hz;
@@ -39,13 +58,17 @@ typedef struct {
 
 static volatile FeedbackData_t feedback = {0.0f, 0.0f, 0};
 static portMUX_TYPE feedback_mux = portMUX_INITIALIZER_UNLOCKED;
-static bool salt_thrower_active = false;
-static volatile float current_salt_percent = 0.0f;
-static volatile float current_brine_percent = 0.0f;
+static bool salt_thrower_active = false;          // Mirrors the thrower enable pin
+static volatile float current_salt_percent = 0.0f;  // Last accepted SALT command (0-100)
+static volatile float current_brine_percent = 0.0f; // Last accepted BRINE command (0-100)
+
+// Startup gate. SALT/BRINE commands are refused until startup_check_completed
+// is true. It becomes true when a STARTUP_CHECK finishes, when the STM32 sends
+// STARTUP_BYPASS, or STARTUP_UNLOCK_TIMEOUT_MS after boot (see main_loop_task).
 static volatile bool startup_check_completed = false;
 static volatile bool startup_check_running = false;
-static volatile TickType_t startup_check_started_tick = 0;
-static volatile TickType_t startup_gate_opened_tick = 0;
+static volatile TickType_t startup_check_started_tick = 0; // When STARTUP_CHECK began
+static volatile TickType_t startup_gate_opened_tick = 0;   // Boot time, for the unlock timeout
 
 static void send_stm32_line(const char *line);
 
@@ -67,26 +90,34 @@ static void configure_external_system_outputs(void)
 	gpio_config(&output_cfg);
 }
 
+// Drive the brine agitator enable output (active-high).
 static void set_brine_agitator_active(bool active)
 {
 	gpio_set_level(BRINE_AGITATOR_ENABLE_PIN, active ? 1 : 0); // logic active-high
 }
 
+// Drive the salt thrower enable output (active-high).
 static void set_salt_thrower_active(bool active)
 {
 	gpio_set_level(SALT_THROWER_ENABLE_PIN, active ? 1 : 0); // logic active-high
 }
 
+// Drive the relay that powers the Sabertooth drive controller. It is switched
+// on at boot and only changed afterwards by the RELAY ON/OFF test commands.
 static void set_sabertooth_relay_active(bool active)
 {
 	gpio_set_level(SABERTOOTH_RELAY_PIN, active ? 1 : 0);
 }
 
+// Drive the hopper vibration motor enable output (active-high).
 static void set_vibration_motor_active(bool active)
 {
 	gpio_set_level(VIBRATION_MOTOR_ENABLE_PIN, active ? 1 : 0); // logic active-high
 }
 
+// Turn the salt thrower and the vibration motor on whenever salt is being
+// dispensed (salt_percent > 0) and off at 0%. Only touches the pins when the
+// state changes, so repeated SALT commands do not toggle anything.
 static void update_salt_thrower_from_salt_percent(float salt_percent)
 {
 	bool should_enable = salt_percent > 0.0f;
@@ -110,6 +141,7 @@ static float clamp_voltage(float voltage)
 	return voltage;
 }
 
+// Limit a commanded percentage to 0-100.
 static float clamp_percent(float percent)
 {
 	if (percent < 0.0f) {
@@ -121,16 +153,22 @@ static float clamp_percent(float percent)
 	return percent;
 }
 
+// Convert a target auger RPM to the salt motor control voltage using the bench
+// calibration in board_config.h. The result never drops below
+// OUTPUT_VOLTAGE_MIN, so a 0 RPM command still outputs about 1.65 V.
 static float rpm_to_v1(float rpm)
 {
 	return clamp_voltage((rpm + RPM_TO_V1_OFFSET) / RPM_TO_V1_DIVISOR);
 }
 
+// Convert a target brine flow (pump controller units, FLOW_MIN-FLOW_MAX) to the
+// brine pump control voltage using the bench calibration in board_config.h.
 static float flow_to_v2(float flow)
 {
 	return clamp_voltage((flow + FLOW_TO_V2_OFFSET) / FLOW_TO_V2_DIVISOR);
 }
 
+// Convert a voltage (0-3.3 V) to an 8-bit DAC code (0-255).
 static uint8_t volts_to_dac(float voltage)
 {
 	if (voltage < 0.0f) {
@@ -184,11 +222,13 @@ static bool apply_percentages(float salt_percent, float brine_percent)
 	return true;
 }
 
+// Apply the same percentage to salt and brine (used by PCT:<percent>).
 static bool apply_percentage(float percent)
 {
 	return apply_percentages(percent, percent);
 }
 
+// Write one reply or telemetry line to the STM32. The caller includes "\r\n".
 static void send_stm32_line(const char *line)
 {
 	if (!line) {
@@ -197,6 +237,9 @@ static void send_stm32_line(const char *line)
 	(void)uart_write_bytes(STM32_UART_NUM, line, strlen(line));
 }
 
+// Start the STARTUP_CHECK sequence: run the brine agitator for
+// STARTUP_CHECK_DURATION_MS (180 s). main_loop_task ends it and replies
+// STATUS:OK,STARTUP_CHECK_COMPLETE. A second request while running is ignored.
 static void start_startup_check(void)
 {
 	if (startup_check_running) {
@@ -214,6 +257,8 @@ static void start_startup_check(void)
 	send_stm32_line("STATUS:OK,STARTUP_CHECK_STARTED\r\n");
 }
 
+// Open the startup gate immediately and stop the agitator. The STM32 sends
+// STARTUP_BYPASS once at boot, so in normal use the gate opens right away.
 static void bypass_startup_check(void)
 {
 	startup_check_running = false;
@@ -223,17 +268,20 @@ static void bypass_startup_check(void)
 	send_stm32_line("STATUS:OK,STARTUP_CHECK_BYPASSED\r\n");
 }
 
-// Accepts commands:[]
-// 1) PCT:<percent>
+// Accepts commands (one per CR/LF-terminated line, case-sensitive):
+// 1) PCT:<percent>                  same percent for salt and brine
 // 2) SALT:<percent>,BRINE:<percent>
-// 3) TEST SALT <percent>
-// 4) TEST BRINE <percent>
-// 5) STARTUP_CHECK
+// 3) TEST SALT <percent>            salt only, brine 0
+// 4) TEST BRINE <percent>           brine only, salt 0
+// 5) STARTUP_CHECK                  run the 180 s agitation check
 // 6) STARTUP_BYPASS
 // 7) s / S (shortcut for STARTUP_BYPASS)
 // 8) AGITATOR ON / AGITATOR OFF
 // 9) THROWER ON  / THROWER OFF
-// 10) VIBRATION ON / VIBRATION OFF
+// 10) RELAY ON / RELAY OFF          Sabertooth power relay
+// 11) VIBRATION ON / VIBRATION OFF
+// Commands 1-4 are refused with STATUS:ERROR,STARTUP_REQUIRED until the
+// startup gate opens. Anything else gets STATUS:ERROR,BAD_CMD.
 static void process_stm32_command(const char *line)
 {
 	if (!line || line[0] == '\0') {
@@ -352,6 +400,9 @@ static void process_stm32_command(const char *line)
 }
 
 // Measures flow frequency by pulse delta in a fixed 1-second window.
+// Blocks the calling task for FLOW_MEASUREMENT_WINDOW_MS. Because the window is
+// 1 s, the edge count equals the frequency in Hz; anything under 1 Hz is
+// reported as 0 to suppress noise when the pump is stopped.
 static void measure_flow_frequency(void)
 {
 	uint32_t count_start;
@@ -379,6 +430,8 @@ static void measure_flow_frequency(void)
 	portEXIT_CRITICAL(&pulse_mux);
 }
 
+// GPIO ISR for the salt auger encoder (RPM_PIN, rising edge). Kept in IRAM
+// and limited to a counter increment so it is safe at high pulse rates.
 static void IRAM_ATTR on_rpm_pulse(void *arg)
 {
 	(void)arg;
@@ -387,6 +440,7 @@ static void IRAM_ATTR on_rpm_pulse(void *arg)
 	portEXIT_CRITICAL_ISR(&pulse_mux);
 }
 
+// GPIO ISR for the brine flow meter (FLOW_PIN, rising edge).
 static void IRAM_ATTR on_flow_pulse(void *arg)
 {
 	(void)arg;
@@ -395,7 +449,9 @@ static void IRAM_ATTR on_flow_pulse(void *arg)
 	portEXIT_CRITICAL_ISR(&pulse_mux);
 }
 
-// Periodic RPM estimator task.
+// Periodic RPM estimator task. Every RPM_TASK_PERIOD_MS (1 s) it takes and
+// clears the edge count, then RPM = pulses / PPR * 60. The 60 assumes the
+// period is exactly one second; change both together.
 static void rpm_task(void *arg)
 {
 	(void)arg;
@@ -417,7 +473,8 @@ static void rpm_task(void *arg)
 	}
 }
 
-// Periodic flow estimator task.
+// Periodic flow estimator task. Each pass blocks for one measurement window
+// inside measure_flow_frequency(), then publishes the result.
 static void flow_task(void *arg)
 {
 	(void)arg;
@@ -433,6 +490,10 @@ static void flow_task(void *arg)
 }
 
 // Line-oriented UART parser for incoming STM32 commands using event queue.
+// Bytes are collected until CR or LF, then the line is handed to
+// process_stm32_command(). A line longer than STM32_RX_LINE_BUFFER_LEN - 1 is
+// dropped and STATUS:ERROR,OVERFLOW is sent. Other UART events (FIFO overflow,
+// break) are ignored.
 static void stm32_rx_task(void *arg)
 {
 	(void)arg;
@@ -479,6 +540,8 @@ static void stm32_rx_task(void *arg)
 // - pushes DAC outputs
 // - reads latest feedback snapshot
 // - sends FLOW:SALT,BRINE,RPM telemetry to STM32
+// - ends a finished STARTUP_CHECK and applies the startup unlock timeout
+// Runs every MAIN_LOOP_PERIOD_MS (150 ms), which sets the FLOW: frame rate.
 static void main_loop_task(void *arg)
 {
 	(void)arg;
@@ -538,6 +601,8 @@ static void main_loop_task(void *arg)
 		fb_flow_hz = feedback.flow_hz;
 		portEXIT_CRITICAL(&feedback_mux);
 
+		// Flow meter: 86 Hz per L/min. Salt has no flow sensor, so its mL/min
+		// figure is an estimate derived from brine (brine / 9).
 		float flow_lpm = (fb_flow_hz > 0.0f) ? (fb_flow_hz / FLOW_HZ_TO_LPM_DIVISOR) : 0.0f;
 		float flow_mlmin = flow_lpm * LPM_TO_MLMIN_FACTOR;
 		uint16_t brine_mlmin = (flow_mlmin > 0.0f) ? (uint16_t)flow_mlmin : 0;
@@ -558,6 +623,10 @@ static void main_loop_task(void *arg)
 	}
 }
 
+// Bring up the DACs, the STM32 UART, the RPM and flow inputs and the enable
+// outputs, set safe outputs (relay on, everything else off, 0% setpoints),
+// send STATUS:OK, then start the four runtime tasks. Never returns: the
+// calling task (app_main) just idles afterwards.
 void dispersion_controller_start(void)
 {
 	// Bring up analog outputs first, then UART and GPIO/interrupt inputs.
@@ -617,6 +686,8 @@ void dispersion_controller_start(void)
  
 	startup_gate_opened_tick = xTaskGetTickCount();
 
+	// apply_percentages() refuses to run while the gate is closed, so open it
+	// briefly to load the 0% setpoints, then close it again.
 	startup_check_completed = true;
 	(void)apply_percentage(0.0f);
 	startup_check_completed = false;
